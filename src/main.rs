@@ -3,7 +3,9 @@ mod vita49;
 mod io_uring_plane;
 mod geometry;
 mod beamformer;
+mod spectrum;
 
+use std::io::Write;
 use std::time::Instant;
 
 use clap::Parser;
@@ -17,6 +19,9 @@ use beamformer::{
 };
 use geometry::{
     AntennaArray, AntennaElement, DelayEngine, EquatorialCoords, ItrfPosition, Lst,
+};
+use spectrum::{
+    FourierEngine, FkTransformer, PowerSpectrumEstimator, RfiMitigation, TerminalSpectrumDisplay,
 };
 use vita49::{Vita49BatchParser, Vita49Packet};
 
@@ -71,6 +76,18 @@ struct Cli {
 
     #[clap(long, default_value_t = 120.0)]
     array_lon: f64,
+
+    #[clap(long, default_value_t = 7)]
+    rfi_median_window: usize,
+
+    #[clap(long, default_value_t = 3.5)]
+    rfi_sigma: f64,
+
+    #[clap(long, default_value_t = 80)]
+    histogram_bars: usize,
+
+    #[clap(long, default_value_t = 20)]
+    histogram_height: usize,
 
     #[clap(long)]
     simulate: bool,
@@ -270,7 +287,7 @@ fn run_simulation(cli: &Cli) {
     let power = BeamformerKernel::compute_output_power(&beam_output);
     info!("  Beam power (avg): {:.6e}", power);
 
-    let spectrum = SpectrumEstimator::power_spectrum(&[beam_output]);
+    let spectrum = SpectrumEstimator::power_spectrum(&[beam_output.clone()]);
     info!("  Spectral channels: {}", spectrum.len());
 
     let freqs: Vec<f64> = (0..cli.n_channels)
@@ -288,6 +305,104 @@ fn run_simulation(cli: &Cli) {
             "    Row {}: {:#018x} (mod {} = {})",
             i, row_addr, SIMD_ALIGN, row_addr % SIMD_ALIGN
         );
+    }
+
+    info!("=== Spectrum Analysis Pipeline ===");
+    let mut fourier = FourierEngine::new();
+
+    {
+        info!("  [1/5] 2D-FFT → f-k Domain ({} antennas × {} samples)", cli.n_antennas, cli.n_time_samples);
+        let fk = FkTransformer::transform(
+            &mut fourier,
+            &corrected_signals,
+            cli.n_channels,
+            cli.n_time_samples,
+        );
+        info!(
+            "    f-k matrix: {} × {} freq bins, wavenumber axis: {:.4}..{:.4}",
+            fk.data.len(), fk.n_freq_bins,
+            fk.wavenumber_axis.iter().cloned().fold(f64::INFINITY, f64::min),
+            fk.wavenumber_axis.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+        );
+    }
+
+    info!("  [2/5] Periodogram PSD on beam output (Welch, segment=2048, overlap=0.5)");
+    let welch_psd = PowerSpectrumEstimator::welch_method(
+        &mut fourier,
+        &beam_output,
+        2048.min(beam_output.len()),
+        0.5,
+    );
+    info!(
+        "    Raw PSD range: {:.3e} .. {:.3e}",
+        welch_psd.iter().cloned().fold(f64::INFINITY, f64::min),
+        welch_psd.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+    );
+
+    info!(
+        "  [3/5] RFI Mitigation: median window={}, σ-clip={}",
+        cli.rfi_median_window, cli.rfi_sigma
+    );
+    let (clean_psd, raw_psd) = RfiMitigation::hybrid_rfi_clean(
+        &mut fourier,
+        &beam_output,
+        cli.rfi_median_window,
+        cli.rfi_sigma,
+    );
+    let mut rfi_masked = 0usize;
+    for i in 0..clean_psd.len() {
+        if (clean_psd[i] - raw_psd[i]).abs() > 1e-15 {
+            rfi_masked += 1;
+        }
+    }
+    info!("    Masked RFI bins: {} / {}", rfi_masked, clean_psd.len());
+
+    info!("  [4/5] Cross-spectrum with first antenna for coherence check");
+    if !corrected_signals.is_empty() {
+        let csd = PowerSpectrumEstimator::cross_spectrum(
+            &mut fourier,
+            &corrected_signals[0],
+            &beam_output,
+        );
+        info!("    Cross-spectrum bins: {}", csd.len());
+    }
+
+    info!("  [5/5] Render ASCII panoramic spectrum");
+    let center_hz = cli.center_freq;
+    let bw_hz = cli.bandwidth;
+    let title = format!(
+        "★ MIMIR BEAMFORMER ★  Sky Coords: RA={:.3}h Dec={:+.2}°  —  Full-Band Power Spectrum",
+        cli.source_ra, cli.source_dec
+    );
+    let spectral_plot = TerminalSpectrumDisplay::render_spectral_line(
+        &clean_psd,
+        center_hz,
+        bw_hz,
+        &title,
+    );
+    {
+        let stdout = std::io::stdout();
+        let mut lock = stdout.lock();
+        let _ = writeln!(lock, "\n{}", spectral_plot);
+
+        let raw_plot = TerminalSpectrumDisplay::render_spectral_line(
+            &raw_psd,
+            center_hz,
+            bw_hz,
+            "Raw (Pre-RFI) Periodogram — comparison",
+        );
+        let _ = writeln!(lock, "{}", raw_plot);
+
+        if !corrected_signals.is_empty() && corrected_signals.len() >= 2 {
+            let ch0_psd = PowerSpectrumEstimator::periodogram(&mut fourier, &corrected_signals[0]);
+            let ch0_plot = TerminalSpectrumDisplay::render_spectral_line(
+                &ch0_psd,
+                center_hz,
+                bw_hz,
+                &format!("Antenna 0 Individual Channel PSD (N={})", cli.n_antennas),
+            );
+            let _ = writeln!(lock, "{}", ch0_plot);
+        }
     }
 
     info!("=== Simulation Complete (All buffers SIMD-aligned) ===");
@@ -510,6 +625,29 @@ fn main() {
                         "[offset={:#010x}] {} packets, {} IQ streams, beam power: {:.6e}",
                         offset, n_packets, all_iq.len(), power
                     );
+
+                    if all_iq.len() >= 4 && beam.len() >= 1024 {
+                        let mut engine = FourierEngine::new();
+                        let (clean_psd, _) = RfiMitigation::hybrid_rfi_clean(
+                            &mut engine,
+                            &beam,
+                            cli.rfi_median_window,
+                            cli.rfi_sigma,
+                        );
+                        let title = format!(
+                            "★ LIVE STREAM @ offset {:#010x} ★  RA={:.2}h Dec={:+.2}°  Beam Power Spectrum",
+                            offset, cli.source_ra, cli.source_dec
+                        );
+                        let plot = TerminalSpectrumDisplay::render_spectral_line(
+                            &clean_psd,
+                            config.center_frequency_hz,
+                            config.bandwidth_hz,
+                            &title,
+                        );
+                        let stdout = std::io::stdout();
+                        let mut lock = stdout.lock();
+                        let _ = writeln!(lock, "\n{}", plot);
+                    }
                 }
             }) {
                 error!("Streaming I/O error: {}", e);

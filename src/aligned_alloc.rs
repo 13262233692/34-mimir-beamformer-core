@@ -35,6 +35,7 @@ unsafe impl<const ALIGN: usize> GlobalAlloc for AlignedAlloc<ALIGN> {
 
 pub struct AlignedVec<T, const ALIGN: usize = ALIGN_AVX512> {
     ptr: NonNull<T>,
+    alloc_ptr: *mut u8,
     cap: usize,
     len: usize,
     _marker: PhantomData<T>,
@@ -49,10 +50,46 @@ impl<T, const ALIGN: usize> AlignedVec<T, ALIGN> {
         let _ = Self::CHECK_POW2;
         AlignedVec {
             ptr: NonNull::dangling(),
+            alloc_ptr: std::ptr::null_mut(),
             cap: 0,
             len: 0,
             _marker: PhantomData,
         }
+    }
+
+    fn do_alloc(count: usize) -> (*mut T, *mut u8, usize) {
+        if count == 0 {
+            return (NonNull::dangling().as_ptr(), std::ptr::null_mut(), 0);
+        }
+        let align = ALIGN.max(std::mem::align_of::<T>());
+        let elem_size = std::mem::size_of::<T>();
+        let raw_size = elem_size.checked_mul(count).expect("capacity overflow");
+        let padded_size = raw_size.next_multiple_of(align);
+        let over_alloc = padded_size + align;
+
+        let layout = Layout::from_size_align(over_alloc, 1).expect("invalid layout");
+        let raw_ptr = unsafe { std::alloc::alloc(layout) };
+        if raw_ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        let raw_addr = raw_ptr as usize;
+        let aligned_addr = raw_addr.next_multiple_of(align);
+        let aligned_ptr = aligned_addr as *mut T;
+        assert!(aligned_addr % align == 0);
+        (aligned_ptr, raw_ptr, count)
+    }
+
+    unsafe fn do_dealloc(alloc_ptr: *mut u8, count: usize) {
+        if alloc_ptr.is_null() {
+            return;
+        }
+        let align = ALIGN.max(std::mem::align_of::<T>());
+        let elem_size = std::mem::size_of::<T>();
+        let raw_size = elem_size.saturating_mul(count);
+        let padded_size = raw_size.next_multiple_of(align);
+        let over_alloc = padded_size + align;
+        let layout = Layout::from_size_align(over_alloc, 1).unwrap();
+        std::alloc::dealloc(alloc_ptr, layout);
     }
 
     pub fn with_capacity(cap: usize) -> Self {
@@ -61,18 +98,11 @@ impl<T, const ALIGN: usize> AlignedVec<T, ALIGN> {
         if cap == 0 {
             return Self::new();
         }
-        let layout = Layout::array::<T>(cap).expect("capacity overflow");
-        let align = ALIGN.max(layout.align());
-        let safe_layout = Layout::from_size_align(layout.size(), align)
-            .expect("invalid layout");
-        let raw_ptr = unsafe { std::alloc::alloc(safe_layout) };
-        if raw_ptr.is_null() {
-            std::alloc::handle_alloc_error(safe_layout);
-        }
-        let ptr = unsafe { NonNull::new_unchecked(raw_ptr as *mut T) };
+        let (ptr, alloc_ptr, real_cap) = Self::do_alloc(cap);
         AlignedVec {
-            ptr,
-            cap,
+            ptr: unsafe { NonNull::new_unchecked(ptr) },
+            alloc_ptr,
+            cap: real_cap,
             len: 0,
             _marker: PhantomData,
         }
@@ -185,32 +215,28 @@ impl<T, const ALIGN: usize> AlignedVec<T, ALIGN> {
         } else {
             self.cap * 2
         };
-        let new_layout = Layout::array::<T>(new_cap).expect("capacity overflow");
-        let align = ALIGN.max(new_layout.align());
-        let safe_layout = Layout::from_size_align(new_layout.size(), align)
-            .expect("invalid layout");
-
-        let new_ptr = if self.cap == 0 {
-            unsafe { std::alloc::alloc(safe_layout) }
-        } else {
-            let old_size = std::mem::size_of::<T>() * self.cap;
-            let old_align = ALIGN.max(std::mem::align_of::<T>());
-            let old_layout = Layout::from_size_align(old_size, old_align).unwrap();
+        let (new_ptr, new_alloc_ptr, real_cap) = Self::do_alloc(new_cap);
+        if self.cap > 0 && self.len > 0 {
+            let copy_bytes = std::mem::size_of::<T>() * self.len;
             unsafe {
-                std::alloc::realloc(
-                    self.ptr.as_ptr() as *mut u8,
-                    old_layout,
-                    safe_layout.size(),
-                )
+                std::ptr::copy_nonoverlapping(
+                    self.ptr.as_ptr() as *const u8,
+                    new_ptr as *mut u8,
+                    copy_bytes,
+                );
             }
-        };
-
-        if new_ptr.is_null() {
-            std::alloc::handle_alloc_error(safe_layout);
+            unsafe {
+                Self::do_dealloc(self.alloc_ptr, self.cap);
+            }
+        } else if !self.alloc_ptr.is_null() {
+            unsafe {
+                Self::do_dealloc(self.alloc_ptr, self.cap);
+            }
         }
 
-        self.ptr = unsafe { NonNull::new_unchecked(new_ptr as *mut T) };
-        self.cap = new_cap;
+        self.ptr = unsafe { NonNull::new_unchecked(new_ptr) };
+        self.alloc_ptr = new_alloc_ptr;
+        self.cap = real_cap;
     }
 
     pub fn resize(&mut self, new_len: usize, value: T)
@@ -249,11 +275,8 @@ impl<T, const ALIGN: usize> Drop for AlignedVec<T, ALIGN> {
                     std::ptr::drop_in_place(self.ptr.as_ptr().add(i));
                 }
             }
-            let size = std::mem::size_of::<T>() * self.cap;
-            let align = ALIGN.max(std::mem::align_of::<T>());
-            let layout = Layout::from_size_align(size, align).unwrap();
             unsafe {
-                std::alloc::dealloc(self.ptr.as_ptr() as *mut u8, layout);
+                Self::do_dealloc(self.alloc_ptr, self.cap);
             }
         }
     }
@@ -322,11 +345,13 @@ impl<T, const ALIGN: usize> IntoIterator for AlignedVec<T, ALIGN> {
 
     fn into_iter(self) -> Self::IntoIter {
         let ptr = self.ptr;
+        let alloc_ptr = self.alloc_ptr;
         let len = self.len;
         let cap = self.cap;
         std::mem::forget(self);
         AlignedVecIter {
             ptr,
+            alloc_ptr,
             idx: 0,
             end: len,
             cap,
@@ -337,6 +362,7 @@ impl<T, const ALIGN: usize> IntoIterator for AlignedVec<T, ALIGN> {
 
 pub struct AlignedVecIter<T, const ALIGN: usize> {
     ptr: NonNull<T>,
+    alloc_ptr: *mut u8,
     idx: usize,
     end: usize,
     cap: usize,
@@ -365,11 +391,8 @@ impl<T, const ALIGN: usize> Drop for AlignedVecIter<T, ALIGN> {
                     std::ptr::drop_in_place(self.ptr.as_ptr().add(i));
                 }
             }
-            let size = std::mem::size_of::<T>() * self.cap;
-            let align = ALIGN.max(std::mem::align_of::<T>());
-            let layout = Layout::from_size_align(size, align).unwrap();
             unsafe {
-                std::alloc::dealloc(self.ptr.as_ptr() as *mut u8, layout);
+                AlignedVec::<T, ALIGN>::do_dealloc(self.alloc_ptr, self.cap);
             }
         }
     }
