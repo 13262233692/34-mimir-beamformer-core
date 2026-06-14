@@ -1,3 +1,4 @@
+mod aligned_alloc;
 mod vita49;
 mod io_uring_plane;
 mod geometry;
@@ -9,9 +10,10 @@ use clap::Parser;
 use log::{error, info, warn};
 use num_complex::Complex64;
 
+use aligned_alloc::{ALIGN_AVX512, F64Buffer, IqBuffer, assert_aligned};
 use beamformer::{
     BeamformerConfig, BeamformerKernel, BeamformingWeights, DigitalDelayLine,
-    HomogeneousMatrixCore, SpectrumEstimator,
+    HomogeneousMatrixCore, SIMD_ALIGN, SpectrumEstimator,
 };
 use geometry::{
     AntennaArray, AntennaElement, DelayEngine, EquatorialCoords, ItrfPosition, Lst,
@@ -95,7 +97,7 @@ fn generate_test_signal(
     n_samples: usize,
     config: &BeamformerConfig,
     delays: &[geometry::GeometricDelay],
-) -> Vec<Vec<Complex64>> {
+) -> Vec<IqBuffer<ALIGN_AVX512>> {
     let mut signals = Vec::with_capacity(n_antennas);
     for ant_idx in 0..n_antennas {
         let delay_secs = if ant_idx < delays.len() {
@@ -103,7 +105,7 @@ fn generate_test_signal(
         } else {
             0.0
         };
-        let mut samples = Vec::with_capacity(n_samples);
+        let mut samples = IqBuffer::<ALIGN_AVX512>::with_capacity(n_samples);
         for t in 0..n_samples {
             let time = t as f64 / config.sample_rate_hz;
             let phase = 2.0 * std::f64::consts::PI * config.center_frequency_hz * (time + delay_secs);
@@ -111,6 +113,7 @@ fn generate_test_signal(
             let noise_im = ((t * 13 + ant_idx * 37) as f64 * 0.001).cos() * 0.01;
             samples.push(Complex64::new(phase.cos() + noise_re, phase.sin() + noise_im));
         }
+        assert_aligned(samples.as_ptr(), ALIGN_AVX512);
         signals.push(samples);
     }
     signals
@@ -126,7 +129,8 @@ fn run_simulation(cli: &Cli) {
         bandwidth_hz: cli.bandwidth,
     };
 
-    info!("=== Mimir Beamformer Core ===");
+    info!("=== Mimir Beamformer Core (SIMD Aligned Edition) ===");
+    info!("SIMD alignment requirement: {} bytes (AVX-512)", SIMD_ALIGN);
     info!("Array: {} antennas, radius {:.1} m", cli.n_antennas, cli.array_radius);
     info!(
         "Source: RA {:.4}h, Dec {:.4}°",
@@ -178,26 +182,43 @@ fn run_simulation(cli: &Cli) {
     }
 
     let raw_signals = generate_test_signal(cli.n_antennas, cli.n_time_samples, &config, &delays);
+    info!(
+        "Aligned signal buffers allocated: {} × {} samples (each aligned to {} bytes)",
+        raw_signals.len(),
+        raw_signals[0].len(),
+        SIMD_ALIGN
+    );
+    for (i, s) in raw_signals.iter().enumerate() {
+        let addr = s.as_ptr() as usize;
+        assert_eq!(
+            addr % SIMD_ALIGN, 0,
+            "FATAL: ANT{} buffer alignment violation! addr={:#018x} mod {} = {}",
+            i, addr, SIMD_ALIGN, addr % SIMD_ALIGN
+        );
+    }
 
     let start = Instant::now();
 
-    let mut corrected_signals = Vec::with_capacity(cli.n_antennas);
+    let mut corrected_signals: Vec<IqBuffer<ALIGN_AVX512>> = Vec::with_capacity(cli.n_antennas);
     for (ant_idx, iq_stream) in raw_signals.iter().enumerate() {
         let mut data = iq_stream.clone();
         if ant_idx < delays.len() {
-            let corrected = DigitalDelayLine::apply_coarse_delay(&data, -delays[ant_idx].delay_samples);
+            let corrected =
+                DigitalDelayLine::apply_coarse_delay(&data, -delays[ant_idx].delay_samples);
             data = corrected;
 
             let phases = {
                 let coarse = delays[ant_idx].delay_samples;
-                let frac_delay = delays[ant_idx].delay_secs
-                    - (coarse as f64 / config.sample_rate_hz);
-                (0..config.n_channels)
-                    .map(|ch| {
-                        let freq = config.channel_frequency(ch);
-                        -2.0 * std::f64::consts::PI * freq * frac_delay
-                    })
-                    .collect::<Vec<_>>()
+                let frac_delay =
+                    delays[ant_idx].delay_secs - (coarse as f64 / config.sample_rate_hz);
+                let mut phases = F64Buffer::<ALIGN_AVX512>::with_capacity(config.n_channels);
+                for ch in 0..config.n_channels {
+                    let freq = config.channel_frequency(ch);
+                    let phase = -2.0 * std::f64::consts::PI * freq * frac_delay;
+                    phases.push(phase);
+                }
+                assert_aligned(phases.as_ptr(), ALIGN_AVX512);
+                phases
             };
             DigitalDelayLine::apply_fine_phase_correction(
                 &mut data,
@@ -218,8 +239,18 @@ fn run_simulation(cli: &Cli) {
             .collect::<Vec<_>>(),
         &config,
     );
+    let weight_addr = weights.weights.as_ptr() as usize;
+    info!(
+        "Beamforming weights: {} entries, base addr {:#018x} (mod {} = {})",
+        weights.n_antennas, weight_addr, SIMD_ALIGN, weight_addr % SIMD_ALIGN
+    );
 
     let beam_output = BeamformerKernel::beamform(&corrected_signals, &weights);
+    let beam_addr = beam_output.as_ptr() as usize;
+    info!(
+        "Beam output: {} samples, base addr {:#018x} (mod {} = {})",
+        beam_output.len(), beam_addr, SIMD_ALIGN, beam_addr % SIMD_ALIGN
+    );
 
     let elapsed = start.elapsed();
     let total_samples = cli.n_antennas * cli.n_time_samples;
@@ -239,22 +270,27 @@ fn run_simulation(cli: &Cli) {
     let power = BeamformerKernel::compute_output_power(&beam_output);
     info!("  Beam power (avg): {:.6e}", power);
 
-    let spectrum = SpectrumEstimator::power_spectrum(&[beam_output.clone()]);
+    let spectrum = SpectrumEstimator::power_spectrum(&[beam_output]);
     info!("  Spectral channels: {}", spectrum.len());
 
-    let delay_matrix = HomogeneousMatrixCore::build_phase_rotation_matrix(
-        &delays,
-        &(0..cli.n_channels)
-            .map(|ch| config.channel_frequency(ch))
-            .collect::<Vec<_>>(),
-    );
+    let freqs: Vec<f64> = (0..cli.n_channels)
+        .map(|ch| config.channel_frequency(ch))
+        .collect();
+    let delay_matrix = HomogeneousMatrixCore::build_phase_rotation_matrix(&delays, &freqs);
     info!(
         "  Phase rotation matrix: {}×{} (freq × antenna)",
         delay_matrix.len(),
         delay_matrix.get(0).map(|r| r.len()).unwrap_or(0)
     );
+    for (i, row) in delay_matrix.iter().enumerate().take(3) {
+        let row_addr = row.as_ptr() as usize;
+        info!(
+            "    Row {}: {:#018x} (mod {} = {})",
+            i, row_addr, SIMD_ALIGN, row_addr % SIMD_ALIGN
+        );
+    }
 
-    info!("=== Simulation Complete ===");
+    info!("=== Simulation Complete (All buffers SIMD-aligned) ===");
 }
 
 fn run_benchmark(cli: &Cli) {
@@ -291,21 +327,42 @@ fn run_benchmark(cli: &Cli) {
 
     info!("Benchmark: {} antennas × {} samples × {} channels",
            cli.n_antennas, cli.n_time_samples, cli.n_channels);
+    info!("  SIMD alignment: {} bytes (AVX-512)", SIMD_ALIGN);
 
     let raw = generate_test_signal(cli.n_antennas, cli.n_time_samples, &config, &delays);
+    for (i, s) in raw.iter().enumerate() {
+        assert_eq!(
+            s.as_ptr() as usize % SIMD_ALIGN, 0,
+            "ANT{} alignment failed!", i
+        );
+    }
+    info!("  All {} input buffers confirmed {}B-aligned", raw.len(), SIMD_ALIGN);
 
     let weights = BeamformingWeights::uniform(cli.n_antennas);
+    assert_eq!(
+        weights.weights.as_ptr() as usize % SIMD_ALIGN, 0,
+        "weights alignment failed!"
+    );
+    info!("  Beamform weights: {}B-aligned", SIMD_ALIGN);
 
     const N_ITERS: usize = 100;
     let start = Instant::now();
+    let mut last_beam_addr: usize = 0;
     for _ in 0..N_ITERS {
-        let _ = BeamformerKernel::beamform(&raw, &weights);
+        let out = BeamformerKernel::beamform(&raw, &weights);
+        last_beam_addr = out.as_ptr() as usize;
     }
     let elapsed = start.elapsed();
     let avg_us = elapsed.as_micros() as f64 / N_ITERS as f64;
     let total_ops = cli.n_antennas * cli.n_time_samples;
     let gflops = (total_ops as f64 * 8.0 * N_ITERS as f64) / elapsed.as_secs_f64() / 1e9;
 
+    info!("  Beam output: {:#018x} (mod {} = {})",
+          last_beam_addr, SIMD_ALIGN, last_beam_addr % SIMD_ALIGN);
+    assert_eq!(
+        last_beam_addr % SIMD_ALIGN, 0,
+        "beam output alignment violated!"
+    );
     info!("  Avg beamform time: {:.1} µs/iter", avg_us);
     info!("  Compute: {:.2} GFLOPS", gflops);
     info!("  Data rate: {:.2} GB/s",
@@ -325,13 +382,24 @@ fn run_benchmark(cli: &Cli) {
         pkt
     };
 
+    const VITA_ITERS: usize = 1_000_000;
     let start = Instant::now();
-    for _ in 0..100000 {
-        let _ = Vita49Packet::parse(&test_pkt);
+    let mut last_iq_addr: usize = 0;
+    for _ in 0..VITA_ITERS {
+        let iq = Vita49Packet::parse(&test_pkt).unwrap().extract_iq_f32();
+        last_iq_addr = iq.as_ptr() as usize;
     }
     let elapsed = start.elapsed();
-    let avg_ns = elapsed.as_nanos() as f64 / 100000.0;
-    info!("  VITA49 parse: {:.0} ns/packet", avg_ns);
+    let avg_ns = elapsed.as_nanos() as f64 / VITA_ITERS as f64;
+    info!("  VITA49 parse + IQ extract: {:.1} ns/packet", avg_ns);
+    info!("  IQ buffer: {:#018x} (mod {} = {})",
+          last_iq_addr, SIMD_ALIGN, last_iq_addr % SIMD_ALIGN);
+    assert_eq!(
+        last_iq_addr % SIMD_ALIGN, 0,
+        "VITA49 IQ buffer alignment violated!"
+    );
+
+    info!("  ✅ ALL ALIGNMENT CHECKS PASSED");
 }
 
 fn main() {
@@ -351,7 +419,7 @@ fn main() {
         return;
     }
 
-    info!("Mimir Beamformer Core v0.1.0 — Starting production pipeline");
+    info!("Mimir Beamformer Core v0.1.0 — Starting production pipeline (SIMD aligned)");
 
     let config = BeamformerConfig {
         n_antennas: cli.n_antennas,
@@ -392,11 +460,12 @@ fn main() {
                 let packets = Vita49BatchParser::parse_stream(data);
                 let n_packets = packets.len();
 
-                let mut all_iq: Vec<Vec<Complex64>> = Vec::new();
+                let mut all_iq: Vec<IqBuffer<ALIGN_AVX512>> = Vec::new();
                 for result in packets {
                     match result {
                         Ok(pkt) => {
                             let iq = pkt.extract_iq_f32();
+                            assert_aligned(iq.as_ptr(), ALIGN_AVX512);
                             if !iq.is_empty() {
                                 all_iq.push(iq);
                             }
@@ -428,7 +497,13 @@ fn main() {
                         &config,
                     );
 
+                    assert_aligned(weights.weights.as_ptr(), ALIGN_AVX512);
+                    for buf in &all_iq {
+                        assert_aligned(buf.as_ptr(), ALIGN_AVX512);
+                    }
+
                     let beam = BeamformerKernel::beamform(&all_iq, &weights);
+                    assert_aligned(beam.as_ptr(), ALIGN_AVX512);
                     let power = BeamformerKernel::compute_output_power(&beam);
 
                     info!(

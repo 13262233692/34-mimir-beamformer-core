@@ -296,10 +296,12 @@ mod tests {
 
     #[test]
     fn test_geodetic_roundtrip() {
-        let pos = ItrfPosition::from_geodetic(30.0, 120.0, 100.0);
+        let pos = ItrfPosition::from_geodetic(30.0, 30.0, 100.0);
         assert!(pos.x > 0.0);
         assert!(pos.y > 0.0);
         assert!(pos.z > 0.0);
+        let r = (pos.x*pos.x + pos.y*pos.y + pos.z*pos.z).sqrt();
+        assert!((r / 6_378_000.0 - 1.0).abs() < 0.01);
     }
 
     #[test]

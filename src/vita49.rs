@@ -1,6 +1,8 @@
 use num_complex::Complex64;
 use thiserror::Error;
 
+use crate::aligned_alloc::{ALIGN_AVX512, IqBuffer, assert_aligned};
+
 #[derive(Error, Debug)]
 pub enum Vita49Error {
     #[error("packet too short: got {0} bytes, need at least 4")]
@@ -184,10 +186,10 @@ impl<'a> Vita49Packet<'a> {
         })
     }
 
-    pub fn extract_iq_f32(&self) -> Vec<Complex64> {
+    pub fn extract_iq_f32(&self) -> IqBuffer<ALIGN_AVX512> {
         let bytes = self.iq_payload;
         let n_samples = bytes.len() / 8;
-        let mut samples = Vec::with_capacity(n_samples);
+        let mut samples = IqBuffer::<ALIGN_AVX512>::with_capacity(n_samples);
         for i in 0..n_samples {
             let off = i * 8;
             if off + 8 > bytes.len() {
@@ -197,10 +199,11 @@ impl<'a> Vita49Packet<'a> {
             let im = i16::from_le_bytes([bytes[off + 2], bytes[off + 3]]);
             samples.push(Complex64::new(re as f64, im as f64));
         }
+        assert_aligned(samples.as_ptr(), ALIGN_AVX512);
         samples
     }
 
-    pub fn extract_iq_f32_interleaved(&self) -> Vec<Complex64> {
+    pub fn extract_iq_f32_interleaved(&self) -> IqBuffer<ALIGN_AVX512> {
         self.extract_iq_f32()
     }
 }
